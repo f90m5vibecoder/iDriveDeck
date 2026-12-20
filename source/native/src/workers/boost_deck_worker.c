@@ -142,6 +142,7 @@ static const struct {
     {0x0c, BD_RPM, PID_ONLY, LIVE_PID_MS}, {0x0d, BD_SPEED, PID_ONLY, LIVE_PID_MS},
     {0x04, BD_LOAD, PID_ONLY, LIVE_PID_MS}, {0x0b, BD_MAP, PID_ONLY, LIVE_PID_MS},
     {0x10, BD_MAF, PID_ONLY, LIVE_PID_MS}, {0x11, BD_THROTTLE, PID_ONLY, LIVE_PID_MS},
+    /* The pedal is read from accel_sources below, not from this pid. */
     {0x49, BD_ACCELERATOR, PID_ONLY, LIVE_PID_MS}, {0x0b, BD_BOOST, PID_FIRST, LIVE_PID_MS},
     {0x5c, BD_OIL_TEMP, PID_ONLY, SLOW_PID_MS}, {0x42, BD_BATTERY, PID_ONLY, SLOW_PID_MS},
     {0x46, BD_AMBIENT, PID_ONLY, SLOW_PID_MS}, {0x5e, BD_FUEL_RATE, PID_ONLY, SLOW_PID_MS},
@@ -154,6 +155,15 @@ static const struct {
     {0x09, BD_LTFT_B2, PID_ONLY, SLOW_PID_MS}, {0x44, BD_LAMBDA_TARGET, PID_ONLY, SLOW_PID_MS},
     {0x3c, BD_CAT_TEMP, PID_ONLY, SLOW_PID_MS}, {0x4c, BD_THROTTLE_TARGET, PID_ONLY, SLOW_PID_MS}
 };
+
+/* Accelerator pedal sources, best first. 01 49 is the sensor's absolute position and rests near 15%
+ * (0x25 on an NBTevo_Y23236I car), so it is the last resort. The BMW DIDs and 01 5A read 0 with no
+ * input; that car refuses 5A (NRC 12). A source that fails hands over to the next one; after the
+ * last, the list starts again after a pause. */
+static const struct { unsigned char pid; unsigned did; } accel_sources[] = {
+    {0, 0x480b}, {0, 0x5814}, {0x5a, 0}, {0x49, 0}
+};
+enum { ACCEL_SOURCES = sizeof accel_sources / sizeof accel_sources[0] };
 
 /* Same contract as read_did: 1 decoded, 0 unavailable or refused, -1 link lost, -3 kept. */
 static int read_pid(struct diag_link *link, unsigned char pid, double *value, unsigned *negative) {
@@ -242,6 +252,7 @@ int main(int argc, char **argv) {
     int no_default_dids = 0; /* the SGBD has a row: only its DIDs are read */
     const unsigned pid_first_slots = (1u<<BD_BOOST)|(1u<<BD_IAT)|(1u<<BD_RAIL)|(1u<<BD_COOLANT);
     int check_fuel_support=1, fuel_supported=1;
+    unsigned accel_source=0; /* index into accel_sources */
     unsigned selected=(1u << 8) - 1;
     uint64_t next_ethanol=0;
     uint64_t obd_due[sizeof obd_pids/sizeof obd_pids[0]] = {0};
@@ -445,9 +456,20 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 unsigned negative = 0;
-                rc = k == BD_FUEL_RATE ? read_fuel_rate(&link,&check_fuel_support,&fuel_supported,&v,&negative) :
-                                         read_pid(&link,obd_pids[i].pid,&v,&negative);
+                if (k == BD_FUEL_RATE)
+                    rc = read_fuel_rate(&link,&check_fuel_support,&fuel_supported,&v,&negative);
+                else if (k == BD_ACCELERATOR && accel_sources[accel_source].did)
+                    rc = read_did(&link,0x12,accel_sources[accel_source].did,&v,0);
+                else
+                    rc = read_pid(&link,k == BD_ACCELERATOR ? accel_sources[accel_source].pid : obd_pids[i].pid,
+                                  &v,&negative);
                 obd_due[i]=bd_mono_ms()+period;
+                if (k == BD_ACCELERATOR && (rc == 0 || rc == -3)) {
+                    f.valid &= ~(1u<<k);
+                    accel_source = (accel_source + 1) % ACCEL_SOURCES;
+                    obd_due[i] = accel_source ? 0 : bd_mono_ms()+10000; /* every source failed: pause */
+                    continue;
+                }
                 if (rc == -3) { obd_failed_until[i]=bd_mono_ms()+read_retry_ms; continue; }
                 if (rc < 0) {
                     diag_link_drop(&link);

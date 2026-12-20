@@ -130,6 +130,14 @@ class TransportTest(unittest.TestCase):
                             if mode == "s63tu" and req[3] == 0x33:
                                 conn.sendall(frame(1, bytes.fromhex("12f4413350")))  # 80 kPa
                                 continue
+                            # Accelerator pedal at rest: 49 is the absolute sensor position (0x25, read
+                            # on an NBTevo_Y23236I car, which refuses 5A). pedal_5a answers 5A.
+                            if mode.startswith("pedal") and req[3] == 0x49:
+                                conn.sendall(frame(1, bytes.fromhex("12f4414925")))
+                                continue
+                            if mode == "pedal_5a" and req[3] == 0x5A:
+                                conn.sendall(frame(1, bytes.fromhex("12f4415a00")))
+                                continue
                             if mode in ("unknown_sgbd", "no_row_sgbd"):
                                 pid = req[3]
                                 data = {0x05: "50", 0x0F: "50", 0x0B: "96", 0x33: "65", 0x23: "03e8"}.get(pid)
@@ -166,7 +174,15 @@ class TransportTest(unittest.TestCase):
                         # Wrong source with a valid-looking payload must be ignored.
                         conn.sendall(frame(1, bytes([0x99, 0xF4, 0x62]) + req[3:] + b"\0\0"))
                         conn.sendall(frame(1, bytes([ecu, 0xF4, 0x7F, 0x22, 0x78])))
-                        if ((mode == "rail_fallback" and did == 0x56D7) or
+                        # Normalized pedal DIDs (8192 = 100%), as read at rest on an NBTevo_Y23236I car.
+                        # pedal answers 480B, pedal_5814 only 5814, any other mode neither.
+                        if did in (0x480B, 0x5814):
+                            if (mode == "pedal" and did == 0x480B) or (mode == "pedal_5814" and did == 0x5814):
+                                payload = b"\x12\xdc" if mode == "pedal_5814" else b"\x00\x00"
+                                result = bytes([ecu, 0xF4, 0x62]) + req[3:] + payload
+                            else:
+                                result = bytes([ecu, 0xF4, 0x7F, 0x22, 0x31])
+                        elif ((mode == "rail_fallback" and did == 0x56D7) or
                                 (mode == "no_trans" and did == 0xDA12) or
                                 (mode == "no_afr" and did == 0x5889)):
                             result = bytes([ecu, 0xF4, 0x7F, 0x22, 0x31])
@@ -283,6 +299,34 @@ class TransportTest(unittest.TestCase):
         finally:
             VALUES.clear(); VALUES.update(old)
         self.assertEqual(float(p[17]), 0)  # ambient here is 99.8 kPa: 0.976 - 0.998 is shown as 0
+
+    PEDAL = ("--signals", str(1 << 21))
+
+    def test_accelerator_pedal_reads_zero_at_rest(self):
+        """01 49 is the pedal sensor's absolute position (about 15% with no input), so APP reads
+        the BMW normalized pedal DID 480B first, which is 0 at rest. 01 49 is never asked for."""
+        p, requests, _ = self.run_collector("pedal", extra=self.PEDAL, cycles=3)
+        self.assertEqual(float(p[47]), 0)
+        self.assertIn(bytes.fromhex("f41222480b"), requests)
+        self.assertNotIn(bytes.fromhex("f4120149"), requests)
+        self.assertNotIn(bytes.fromhex("f412015a"), requests)
+
+    def test_accelerator_pedal_uses_5814_when_480b_is_refused(self):
+        p, requests, _ = self.run_collector("pedal_5814", extra=self.PEDAL, cycles=3)
+        self.assertAlmostEqual(float(p[47]), 0x12dc * 100 / 8192, places=2)  # 58.9%, half pressed
+        self.assertEqual(requests.count(bytes.fromhex("f41222480b")), 1)
+        self.assertNotIn(bytes.fromhex("f4120149"), requests)
+
+    def test_accelerator_pedal_uses_relative_pid_without_the_dids(self):
+        p, requests, _ = self.run_collector("pedal_5a", extra=self.PEDAL, cycles=4)
+        self.assertEqual(float(p[47]), 0)
+        self.assertNotIn(bytes.fromhex("f4120149"), requests)
+
+    def test_accelerator_pedal_falls_back_to_absolute_position_last(self):
+        p, requests, _ = self.run_collector("pedal_49", extra=self.PEDAL, cycles=5)
+        self.assertAlmostEqual(float(p[47]), 0x25 * 100 / 255, places=2)
+        for refused in ("f41222480b", "f412225814", "f412015a"):
+            self.assertEqual(requests.count(bytes.fromhex(refused)), 1)  # each tried once, then 49 only
 
     def test_egs_f150_identification_switches_the_transmission_temperature_did(self):
         """A 22 F150 reply for an SGBD in egs_signal_table.h (here, GSZFBCE) is read instead of
